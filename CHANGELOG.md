@@ -1,5 +1,15 @@
 # Pomar changes
 
+## Unreleased
+
+### Removed
+- `pomar mail-bridge`. The bridge is maintained in OpenAgentInbox and drives `pomar acp-bridge`. The new bridge does not read the built-in bridge's state file, so drain that file first. Before upgrading, with the old binary:
+  1. Stop the running `pomar mail-bridge`.
+  2. Release each held claim with `--reconcile MESSAGE_ID`.
+  3. Run it once more with the same options, `--once` and `--since 18446744073709551615`, which starts no new task and sends the status replies still owed. Repeat until it exits 0: a held claim or an unsent reply makes it exit nonzero.
+
+  Then follow [Moving from the built-in bridge](https://github.com/rodriveracom/openagentinbox/blob/main/connectors/pomar/README.md#moving-from-the-built-in-bridge).
+
 ## v0.1.0-rc.2 · Source preview
 
 Covers Slices 20 to 30 and PRs #233-#252 on top of the Slice 19 cutover. Source preview only: signed macOS binaries are not published, and native Claude and Codex seat qualification is pending.

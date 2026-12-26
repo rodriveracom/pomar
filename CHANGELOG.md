@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Removed
+- The status window app (`tools/PomarApp.swift`) and the `--app` and `--dmg` packaging options. Pomar.app is built separately.
 - `pomar mail-bridge`. The bridge is maintained in OpenAgentInbox and drives `pomar acp-bridge`. The new bridge does not read the built-in bridge's state file, so drain that file first. Before upgrading, with the old binary:
   1. Stop the running `pomar mail-bridge`.
   2. Release each held claim with `--reconcile MESSAGE_ID`.

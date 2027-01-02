@@ -303,6 +303,8 @@ journals under retained/NAME/INC/t-*.ndjson contain raw private input and
 output. They use mode 0600, with an 8 MiB limit per turn. A full journal fails
 the turn. Do not upload journals or stream transcripts as receipts. Input
 is bounded at 1 MiB, 256 frames and 262144 bytes per line including newline.
+A frame from the harness may nest 126 objects and arrays, itself included; a
+deeper one fails the turn as `invalid_frame`.
 Removing a seat removes its runtime and replay data.
 
 ## Orchard controls

@@ -174,6 +174,17 @@ impl<'a> Journal<'a> {
 
 pub(super) const LIMIT: usize = 8 * 1024 * 1024;
 pub(super) const INPUT: usize = 1024 * 1024;
+/// Objects and arrays one inside the next, the frame included. The parser takes
+/// 127 and a journal line holds the frame inside one more object.
+const NESTING: usize = 126;
+
+fn nests_within(v: &Value, left: usize) -> bool {
+    match v {
+        Value::Array(a) => left > 0 && a.iter().all(|v| nests_within(v, left - 1)),
+        Value::Object(o) => left > 0 && o.values().all(|v| nests_within(v, left - 1)),
+        _ => true,
+    }
+}
 
 pub(super) fn frames(data: &[u8]) -> Result<Vec<Value>> {
     ensure(data.len() <= INPUT, "input too large")?;
@@ -542,7 +553,7 @@ pub(super) fn exchange(
                 if buf.ends_with(b"\n") {
                     let v: Value =
                         serde_json::from_slice(&buf).map_err(|_| fault("invalid_frame"))?;
-                    if !v.is_object() {
+                    if !v.is_object() || !nests_within(&v, NESTING) {
                         return Err(fault("invalid_frame"));
                     }
                     buf.clear();

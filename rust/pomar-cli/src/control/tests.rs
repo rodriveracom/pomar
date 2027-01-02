@@ -1890,6 +1890,39 @@ fn failure(replies: &[u8]) -> &'static str {
     wire::reason(&simulate(b"{\"id\":1}", json!({}), replies).unwrap_err())
 }
 #[test]
+fn a_journaled_frame_can_be_read_back() -> Result {
+    // `containers` objects and arrays, one inside the next, the frame included.
+    let run = |containers: usize| -> Result<(Result<&'static str>, Vec<u8>)> {
+        let (arrays, id) = (containers - 1, 1);
+        let line = format!(
+            "{{\"id\":{id},\"result\":{}{}}}\n",
+            "[".repeat(arrays),
+            "]".repeat(arrays)
+        );
+        let (local, mut peer) = UnixStream::pair()?;
+        peer.write_all(line.as_bytes())?;
+        let mut journal = Vec::new();
+        let result = wire::exchange(
+            local,
+            &[json!({"id":1})],
+            wire::End::Id(json!(1)),
+            Instant::now() + Duration::from_secs(2),
+            &AtomicBool::new(false),
+            std::sync::mpsc::sync_channel(1).1,
+            &mut wire::Journal::new("test", &mut journal),
+        );
+        Ok((result, journal))
+    };
+    let (result, journal) = run(126)?;
+    assert_eq!(result?, "completed");
+    assert_eq!(incident::frames(&journal)?, Some(json!({"count":1,"frame":2})));
+    let (result, journal) = run(127)?;
+    assert_eq!(wire::reason(&result.unwrap_err()), "invalid_frame");
+    // The refused frame is not saved, and what is saved still reads.
+    assert_eq!(incident::frames(&journal)?, None);
+    Ok(())
+}
+#[test]
 fn failures_have_closed_reasons() -> Result {
     assert_eq!(failure(b""), "peer_eof");
     assert_eq!(failure(b"{\"type\":\"PRIVATE-SENTINEL\""), "peer_eof");

@@ -18,6 +18,7 @@
 - `docs/maintaining.md` records the operating rules and open follow-ups for maintaining Pomar.
 
 ### Fixed
+- A harness frame nested 127 objects and arrays deep was accepted, then could not be read back from its journal: `turn stream`, Orchard's `frames` and the turn's incident record failed on it. Such a frame now fails the turn as `invalid_frame`.
 - `docs/serve.md` says that the incident list names every seat's retained turns, including to an MCP client of an RPC-only venue.
 - A stopped seat is read once more for `egress.refused`, so fewer refusals just before a stop are missed; `docs/serve.md` lists the cases that remain.
 - `docs/capability-envelope.md` says that a caller of the review gate can obtain the model credential through the reply.

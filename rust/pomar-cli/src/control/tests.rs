@@ -1175,6 +1175,7 @@ fn control_roundtrip() -> Result {
                 "--nocapture",
             ])
             .env("POMAR_CONTROL_CHILD", "1")
+            .env("POMAR_ORCHARD","1")
             .env("POMAR_VENUE", root.join("v"))
             .output()?;
         fs::remove_dir_all(root)?;
@@ -1208,6 +1209,15 @@ fn control_roundtrip() -> Result {
     save(&d.join("rust-trial.json"), &row)?;
     let h = hub(home.clone());
     h.restore(&seats()?)?;
+    let view=call(&h,"orchard.control",json!({"schema":"pomar.orchard/v1","op":"list"}))?;
+    assert_eq!(view["data"]["seats"][0]["name"],"test","{view}");
+    let mut action=json!({"schema":"pomar.orchard/v1","op":"park","venue":view["venue"],
+        "generation":"old","name":"test","session":"s-test","phase":"running","agent":"codex","incarnation":inc});
+    assert_eq!(call(&h,"orchard.control",action.clone())?["error"],"refresh required");
+    action["generation"]=view["generation"].clone();
+    action["session"]=json!("reused");
+    assert_eq!(call(&h,"orchard.control",action.clone())?["error"],"stale seat");
+    action["session"]=json!("s-test");
     assert!(h
         .wake("second", &Value::Null)
         .unwrap_err()
@@ -1232,6 +1242,12 @@ fn control_roundtrip() -> Result {
     let mut input = String::new();
     BufReader::new(&vendor).read_line(&mut input)?;
     assert!(input.contains("ask"));
+    action["op"]=json!("frames");
+    action["turn"]=id.clone();
+    let page=call(&h,"orchard.control",action.clone())?;
+    assert!(page["data"]["frames"][0]["body"].is_null() && page["data"]["offset"].as_u64().is_some_and(|n|n>0),"{page}");
+    assert!(!page.to_string().contains("ask"));
+
     let age = |h: &Arc<Hub>| -> Result<u64> {
         let status = call(h, "turn.status", json!({"turn_id":id}))?;
         Ok(status["last_output_age_ms"].as_u64().unwrap())
@@ -2361,5 +2377,374 @@ fn restore_repairs_recovery_committed_before_index_sync()->Result {
         assert_eq!(s.incidents.page(None,8,u64::MAX).unwrap().0.len(),4);
     }
     fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+/// Runs `test` again in a child with its own venue, so the Orchard flag and
+/// `POMAR_VENUE` never reach concurrent tests.
+fn orchard_child(test: &str, flag: bool) -> Result<bool> {
+    if env::var("POMAR_ORCHARD_CHILD").as_deref() == Ok(test) {
+        return Ok(true);
+    }
+    let mut parent = env::temp_dir().canonicalize()?;
+    if venue::ci_sockets(&parent.join("p-0123456789abcdef/v")).is_err() {
+        parent = Path::new("/tmp").canonicalize()?;
+    }
+    let root = parent.join(persistent::random("p")?);
+    owner::mkdir(&root)?;
+    let mut child = std::process::Command::new(env::current_exe()?);
+    child
+        .args(["--exact", &format!("control::tests::{test}"), "--nocapture"])
+        .env("POMAR_ORCHARD_CHILD", test)
+        .env("POMAR_VENUE", root.join("v"))
+        .env_remove("POMAR_ORCHARD");
+    if flag {
+        child.env("POMAR_ORCHARD", "1");
+    }
+    let done = child.output()?;
+    fs::remove_dir_all(root)?;
+    let out = String::from_utf8_lossy(&done.stdout);
+    // A filter that matches no test would otherwise pass.
+    assert!(
+        done.status.success() && out.contains("1 passed"),
+        "{out}{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    Ok(false)
+}
+
+/// A retained Codex seat that reads as running. The returned lock holds it so.
+fn running_seat(name: &str, inc: &str) -> Result<File> {
+    let v = persistent::open()?;
+    let dir = v.root.join("retained").join(name);
+    if !v.root.join("retained").try_exists()? {
+        owner::mkdir(&v.root.join("retained"))?;
+    }
+    owner::mkdir(&dir)?;
+    let d = dir.join(inc);
+    owner::mkdir(&d)?;
+    let m = dir.metadata()?;
+    let row = json!({"state":"ready","kind":"seat","class":"retained","id":name,"incarnation":inc,"mode":"rpc","agent":"codex","phase":"starting","environment":format!("seat-{name}"),"session":format!("s-{name}"),"ino":m.ino(),"dev":m.dev(),"memory":1024,"cpus":1,"disk":0});
+    let lock = File::open(&dir)?;
+    lock.try_lock().unwrap();
+    v.put(&row)?;
+    drop(v);
+    let mut status = row.clone();
+    status["phase"] = json!("running");
+    status["vm_stopped"] = json!("false");
+    save(&d.join(format!("vm-status-{inc}.json")), &status)?;
+    save(&d.join("rust-trial.json"), &row)?;
+    Ok(lock)
+}
+
+fn control_home() -> Result<PathBuf> {
+    let home = persistent::open()?.root.join(".control");
+    owner::mkdir(&home)?;
+    Ok(home)
+}
+
+fn orchard(h: &Arc<Hub>, p: &Value) -> Result<Value> {
+    call(h, "orchard.control", p.clone())
+}
+
+const OPS: [&str; 12] = [
+    "list", "create", "retire", "wake", "switch", "park", "recover", "diff", "start", "cancel",
+    "reply", "frames",
+];
+
+#[test]
+fn orchard_refuses_without_the_flag() -> Result {
+    if !orchard_child("orchard_refuses_without_the_flag", false)? {
+        return Ok(());
+    }
+    venue::command(&["venue", "init", "--rpc-only"])?;
+    let _seat = running_seat("test", "i-0123456789abcdef")?;
+    let h = hub(control_home()?);
+    h.restore(&seats()?)?;
+    for op in OPS {
+        let reply = orchard(&h, &json!({"schema":"pomar.orchard/v1","op":op,"name":"test"}))?;
+        assert_eq!(reply["error"], "orchard disabled", "{op}: {reply}");
+    }
+    assert!(h.state.lock().unwrap().busy.is_empty());
+    Ok(())
+}
+
+#[test]
+fn orchard_refuses_a_standard_venue() -> Result {
+    if !orchard_child("orchard_refuses_a_standard_venue", true)? {
+        return Ok(());
+    }
+    venue::command(&["venue", "init"])?;
+    let h = hub(control_home()?);
+    h.restore(&seats()?)?;
+    for op in OPS {
+        let reply = orchard(&h, &json!({"schema":"pomar.orchard/v1","op":op,"name":"test"}))?;
+        assert_eq!(reply["error"], "wrong RPC venue", "{op}: {reply}");
+    }
+    Ok(())
+}
+
+#[test]
+fn orchard_refuses_the_wrong_owner() -> Result {
+    if !orchard_child("orchard_refuses_the_wrong_owner", true)? {
+        return Ok(());
+    }
+    venue::command(&["venue", "init", "--rpc-only"])?;
+    let _seat = running_seat("test", "i-0123456789abcdef")?;
+    let _other = running_seat("other", "i-fedcba9876543210")?;
+    let h = hub(control_home()?);
+    h.restore(&seats()?)?;
+    let list = json!({"schema":"pomar.orchard/v1","op":"list"});
+
+    // A daemon whose home is not inside this venue owns none of its seats.
+    let outside = persistent::open()?.root.parent().unwrap().join("elsewhere");
+    owner::mkdir(&outside)?;
+    let reply = orchard(&hub(outside), &list)?;
+    assert_eq!(reply["error"], "unidentified venue", "{reply}");
+
+    let view = orchard(&h, &list)?;
+    let mine = json!({"schema":"pomar.orchard/v1","venue":view["venue"],"generation":view["generation"],
+        "name":"test","session":"s-test","phase":"running","agent":"codex","incarnation":"i-0123456789abcdef"});
+    let mut action = mine.clone();
+    action["op"] = json!("park");
+    action["venue"] = json!("another-venue");
+    assert_eq!(orchard(&h, &action)?["error"], "refresh required");
+
+    let (query, mut peer) = admitted(&h)?;
+    // A turn is readable only while its seat runs the machine it ran on.
+    let readable = |want: bool| -> Result {
+        let listed = orchard(&h, &list)?;
+        assert_eq!(listed["data"]["turns"][0]["readable"], want, "{listed}");
+        Ok(())
+    };
+    readable(true)?;
+    {
+        let mut s = h.state.lock().unwrap();
+        let real = s.turns[0]["incarnation"].clone();
+        s.turns[0]["incarnation"] = json!("i-0000000000000000");
+        drop(s);
+        readable(false)?;
+        h.state.lock().unwrap().turns[0]["incarnation"] = real;
+    }
+    let id = query["turn_id"].clone();
+    // The other seat's scope is valid, and the turn is not its own.
+    let mut theirs = mine.clone();
+    theirs["name"] = json!("other");
+    theirs["session"] = json!("s-other");
+    theirs["incarnation"] = json!("i-fedcba9876543210");
+    theirs["turn"] = id.clone();
+    theirs["seq"] = json!(1);
+    theirs["payload"] = json!({"id":1,"result":{}});
+    for op in ["frames", "cancel", "reply"] {
+        theirs["op"] = json!(op);
+        let reply = orchard(&h, &theirs)?;
+        assert_eq!(reply["error"], "stale turn", "{op}: {reply}");
+    }
+    assert_eq!(call(&h, "turn.status", json!({"turn_id":id}))?["status"], "running");
+
+    // Removal names the seat and never takes a running one.
+    let mut retire = mine.clone();
+    retire["op"] = json!("retire");
+    retire["name"] = json!("other");
+    retire["session"] = json!("s-other");
+    retire["incarnation"] = json!("i-fedcba9876543210");
+    retire["confirm"] = json!("test");
+    assert_eq!(orchard(&h, &retire)?["error"], "confirm seat removal");
+    retire["confirm"] = json!("other");
+    assert_eq!(orchard(&h, &retire)?["error"], "removal refused");
+    assert!(persistent::open()?.root.join("retained/other").is_dir());
+    assert!(!h.state.lock().unwrap().busy.contains("other"));
+
+    write_line(peer.get_mut(), &json!({"id":1,"result":{}}))?;
+    assert_eq!(call(&h, "turn.wait", query)?["status"], "completed");
+    Ok(())
+}
+
+#[test]
+fn orchard_refuses_a_stale_view() -> Result {
+    if !orchard_child("orchard_refuses_a_stale_view", true)? {
+        return Ok(());
+    }
+    venue::command(&["venue", "init", "--rpc-only"])?;
+    let _seat = running_seat("test", "i-0123456789abcdef")?;
+    let home = control_home()?;
+    let h = hub(home.clone());
+    h.restore(&seats()?)?;
+    let view = orchard(&h, &json!({"schema":"pomar.orchard/v1","op":"list"}))?;
+    let mut action = json!({"schema":"pomar.orchard/v1","op":"park","venue":view["venue"],
+        "generation":view["generation"],"name":"test","session":"s-test","phase":"running",
+        "agent":"codex","incarnation":"i-0123456789abcdef"});
+
+    // The seat moved on after it was listed.
+    for (key, old) in [
+        ("incarnation", "i-fedcba9876543210"),
+        ("session", "s-before"),
+        ("phase", "stopped"),
+        ("agent", "claude"),
+    ] {
+        let mut stale = action.clone();
+        stale[key] = json!(old);
+        assert_eq!(orchard(&h, &stale)?["error"], "stale seat", "{key}");
+
+        // It can also move on between that check and the operation, so the
+        // operation checks the scope again against the row it acts on.
+        let p = json!({"name":"test","seat":"test","payload":{},"idempotency_key":key,"orchard_scope":stale});
+        for op in ["seat.park", "seat.recover", "seat.wake", "seat.diff"] {
+            let error = h.lifecycle(op, &p, false).unwrap_err().to_string();
+            assert_eq!(error, "stale seat", "{op} {key}");
+        }
+        assert_eq!(h.start(&p).unwrap_err().to_string(), "stale seat", "{key}");
+        let s = h.state.lock().unwrap();
+        assert!(s.busy.is_empty() && s.starting.is_empty() && s.turns.is_empty(), "{key}");
+    }
+
+    // Callers cannot supply the internal scope themselves.
+    let reply = call(&h, "turn.start", json!({"seat":"test","payload":{},"orchard_scope":action}))?;
+    assert_eq!(reply["error"], "reserved parameter", "{reply}");
+
+    // A replaced daemon answers nothing listed from the one before it.
+    let restarted = hub(home);
+    restarted.restore(&seats()?)?;
+    assert_eq!(orchard(&restarted, &action)?["error"], "refresh required");
+    action["op"] = json!("retire");
+    action["confirm"] = json!("test");
+    assert_eq!(orchard(&restarted, &action)?["error"], "refresh required");
+    assert!(persistent::open()?.root.join("retained/test").is_dir());
+    Ok(())
+}
+
+#[test]
+fn orchard_retire_keeps_a_substituted_workspace() -> Result {
+    use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+    if !orchard_child("orchard_retire_keeps_a_substituted_workspace", true)? {
+        return Ok(());
+    }
+    venue::command(&["venue", "init", "--rpc-only"])?;
+    let v = persistent::open()?;
+    let dir = v.root.join("retained/test");
+    owner::mkdir(&v.root.join("retained"))?;
+    owner::mkdir(&dir)?;
+    let disk = dir.join("workspace.ext4");
+    let image = |path: &Path| -> Result {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        io::Write::write_all(&mut f, b"workspace")?;
+        Ok(())
+    };
+    image(&disk)?;
+    let (m, st) = (dir.metadata()?, disk.metadata()?);
+    v.put(&json!({"state":"ready","kind":"seat","class":"retained","id":"test","mode":"rpc",
+        "agent":"codex","phase":"stopped","environment":"seat-test","session":"s-test",
+        "ino":m.ino(),"dev":m.dev(),"disk_inode":st.ino(),"logical_disk":st.len(),
+        "disk":4096,"memory":1024,"cpus":1}))?;
+    drop(v);
+    let h = hub(control_home()?);
+    h.restore(&seats()?)?;
+    let view = orchard(&h, &json!({"schema":"pomar.orchard/v1","op":"list"}))?;
+    let retire = json!({"schema":"pomar.orchard/v1","op":"retire","venue":view["venue"],
+        "generation":view["generation"],"name":"test","session":"s-test","phase":"stopped",
+        "agent":"codex","incarnation":null,"confirm":"test"});
+    let refused = |want: &str| -> Result {
+        let reply = orchard(&h, &retire)?;
+        assert_eq!(reply["error"], want, "{reply}");
+        assert!(dir.is_dir());
+        assert!(!h.state.lock().unwrap().busy.contains("test"));
+        Ok(())
+    };
+    let original = dir.join("original");
+    fs::rename(&disk, &original)?;
+
+    // Same name, size and mode, but not the file the seat was given.
+    image(&disk)?;
+    refused("workspace missing or replaced")?;
+    fs::remove_file(&disk)?;
+
+    // A link to the right file is not that file.
+    symlink(&original, &disk)?;
+    refused("input path must be canonical")?;
+    assert_eq!(fs::read(&original)?, b"workspace");
+    fs::remove_file(&disk)?;
+
+    fs::rename(&original, &disk)?;
+    // A removal that stops while its row is being written leaves the row
+    // unchanged and a partial file beside it.
+    let pending = persistent::open()?.root.join("ledger/.pending");
+    let partial = |path: &Path| -> Result {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        io::Write::write_all(&mut f, b"{\"state\":\"remov")?;
+        Ok(())
+    };
+    partial(&pending)?;
+    assert_eq!(persistent::open()?.report()?["unaccounted"], 0);
+    assert!(!pending.try_exists()?);
+    assert_eq!(persistent::open()?.item("seat", "test")?["state"], "ready");
+    partial(&pending)?;
+    let reply = orchard(&h, &retire)?;
+    assert_eq!(reply["data"]["removed"], true, "{reply}");
+    assert!(!dir.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_removal_is_finished_and_spares_other_seats() -> Result {
+    use std::os::unix::fs::MetadataExt;
+    if !orchard_child("interrupted_removal_is_finished_and_spares_other_seats", true)? {
+        return Ok(());
+    }
+    venue::command(&["venue", "init", "--rpc-only"])?;
+    let v = persistent::open()?;
+    let retained = v.root.join("retained");
+    owner::mkdir(&retained)?;
+    // Each row is what a removal leaves if it stops after recording itself.
+    let stranded = |name: &str| -> Result<PathBuf> {
+        let dir = retained.join(name);
+        owner::mkdir(&dir)?;
+        let m = dir.metadata()?;
+        v.put(&json!({"state":"removing","kind":"seat","class":"retained","id":name,
+            "mode":"rpc","agent":"codex","phase":"stopped","environment":format!("seat-{name}"),
+            "session":format!("s-{name}"),"ino":m.ino(),"dev":m.dev(),
+            "disk":0,"memory":1024,"cpus":1}))?;
+        Ok(dir)
+    };
+    let gone = stranded("gone")?;
+    fs::remove_dir(&gone)?;
+    let half = stranded("half")?;
+    fs::write(half.join("profile.json"), b"{}")?;
+    // A directory put in a seat's place is not the one being removed.
+    let swapped = stranded("swapped")?;
+    fs::rename(&swapped, retained.join("aside"))?;
+    owner::mkdir(&swapped)?;
+    drop(v);
+
+    assert!(seats()?.is_empty());
+    assert!(!half.try_exists()?);
+    assert!(swapped.is_dir());
+    {
+        let v = persistent::open()?;
+        assert!(v.item("seat", "gone").is_err());
+        assert!(v.item("seat", "half").is_err());
+        assert_eq!(v.item("seat", "swapped")?["state"], "removing");
+    }
+    let h = hub(control_home()?);
+    h.restore(&seats()?)?;
+    let view = orchard(&h, &json!({"schema":"pomar.orchard/v1","op":"list"}))?;
+    let retire = json!({"schema":"pomar.orchard/v1","op":"retire","venue":view["venue"],
+        "generation":view["generation"],"name":"swapped","confirm":"swapped"});
+    assert_eq!(orchard(&h, &retire)?["error"], "seat directory changed");
+
+    // Once the recorded directory is back, asking again finishes the removal.
+    fs::remove_dir(&swapped)?;
+    fs::rename(retained.join("aside"), &swapped)?;
+    let reply = orchard(&h, &retire)?;
+    assert_eq!(reply["data"]["removed"], true, "{reply}");
+    assert!(!swapped.try_exists()?);
+    assert!(persistent::open()?.item("seat", "swapped").is_err());
     Ok(())
 }

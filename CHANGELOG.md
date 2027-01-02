@@ -3,9 +3,11 @@
 ## Unreleased
 
 ### Changed
+- `pomar seat rm` records a removal before deleting anything. An interrupted one no longer stops the venue from listing or serving its other seats, and is finished by the next listing or a repeated removal. A ledger write interrupted before it took effect is discarded, and no longer blocks later writes and admissions.
 - A seat session with unconfirmed stops for four incarnations is refused new boots and turns until one is confirmed stopped; see `docs/serve.md`.
 
 ### Added
+- `orchard.control` lets a local same-user client list, create, drive and remove retained seats. It is off unless the daemon runs with `POMAR_ORCHARD=1` on an RPC-only venue, it does not authenticate the client, and `retire` permanently deletes the seat.
 - `docs/remote-pairing.md` proposes a wire contract for pairing remote clients. Nothing is implemented.
 - `pomar turn incidents` and the MCP tool `pomar_turn_incidents` list the turns whose incident records are retained.
 - `examples/envelope_review_gate.py` is a single SSH forced command that runs one review from a bundle and a task.
